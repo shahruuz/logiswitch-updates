@@ -1,0 +1,225 @@
+diff -ru a/LogiSwitch/LogiSwitch.ps1 b/LogiSwitch/LogiSwitch.ps1
+--- a/LogiSwitch/LogiSwitch.ps1	2026-11-26 12:35:16.000000000 +0000
++++ b/LogiSwitch/LogiSwitch.ps1	2026-12-01 00:15:24.707359713 +0000
+@@ -955,8 +955,9 @@
+     $b = @($script:ble | Where-Object { $_.Name -eq $d.Name }) | Select-Object -First 1
+     if ($b) { return [bool]$b.Up } else { return $true }
+   }
+-  function Invoke-Follow([string]$who) {
+-    if (((Get-Date) - $script:lastSwitch).TotalSeconds -lt 5) { Write-WatchLog "$who left (part of our own switch)"; return }
++  # $leftAt = when it left. A device that left within 5 s of our own switch (before or after it) was part of it.
++  function Invoke-Follow([string]$who, [DateTime]$leftAt = (Get-Date)) {
++    if (($leftAt - $script:lastSwitch).TotalSeconds -lt 5) { Write-WatchLog "$who left (part of our own switch)"; return }
+     $idle = [LogiCursor]::IdleSeconds()
+     if ($idle -gt 60) { Write-WatchLog ("$who left while this PC was idle for {0:N0} s - treated as sleep/power-off, nothing follows" -f $idle); return }
+     $others = @($cache | Where-Object { $_.Name -ne $who -and (Test-StillHere $_) })
+@@ -964,6 +965,26 @@
+     Invoke-LogiSwitch ("$who switched away -> {0} follow" -f (($others | ForEach-Object Name) -join ' + ')) $others
+   }
+ 
++  # A device whose link drops for a moment (interference, a weak battery: the pointer gets choppy, then
++  # the link resets) disconnects and comes back within a second or two; a device sent to the other
++  # computer stays away. So a disconnect only counts as a switch once the device has stayed away 3 s.
++  $script:followWaitSec = 3
++  $script:awaySince = @{}
++  function Set-DeviceAway([string]$who) { if (-not $script:awaySince.ContainsKey($who)) { $script:awaySince[$who] = Get-Date } }
++  function Set-DeviceBack([string]$who) {
++    if ($script:awaySince.ContainsKey($who)) {
++      $gone = ((Get-Date) - $script:awaySince[$who]).TotalSeconds
++      $script:awaySince.Remove($who)
++      Write-WatchLog ("$who dropped out for {0:N1} s and came back - a connection hiccup, not a switch; nothing follows" -f $gone)
++    } else { Write-WatchLog "$who is back on this PC" }
++  }
++  function Invoke-DueFollows {
++    foreach ($who in @($script:awaySince.Keys)) {
++      $leftAt = $script:awaySince[$who]
++      if (((Get-Date) - $leftAt).TotalSeconds -ge $script:followWaitSec) { $script:awaySince.Remove($who); Invoke-Follow $who $leftAt }
++    }
++  }
++
+   # Bluetooth devices: Windows reports their live connection state (WinRT), so a mouse or keyboard
+   # switched away with its own Easy-Switch button is noticed within ~0.25 s.
+   $script:ble = @(); $script:bleNames = ''; $script:asTask = $null; $script:lastBlePoll = [DateTime]::MinValue
+@@ -1113,8 +1134,8 @@
+     }
+     if ($MaxSeconds -gt 0 -and ((Get-Date) - $start).TotalSeconds -ge $MaxSeconds) { break }
+     for ($ev = [KeyboardFollow]::Take(); $ev; $ev = [KeyboardFollow]::Take()) {
+-      if ($ev -like 'left:*') { Invoke-Follow $ev.Substring(5) }
+-      elseif ($ev -like 'back:*') { Write-WatchLog "$($ev.Substring(5)) is back on this PC" }
++      if ($ev -like 'left:*') { Set-DeviceAway $ev.Substring(5) }
++      elseif ($ev -like 'back:*') { Set-DeviceBack $ev.Substring(5) }
+       elseif ($ev -like 'info:*') { Write-WatchLog $ev.Substring(5) }
+     }
+     if ($script:clipOn -and ((Get-Date) - $script:lastClipPoll).TotalMilliseconds -ge 120) {
+@@ -1173,10 +1194,11 @@
+       $script:lastBlePoll = Get-Date
+       foreach ($b in $script:ble) {
+         $up = ($b.Le.ConnectionStatus -eq 'Connected')
+-        if ($b.Up -and -not $up) { $b.Up = $false; Invoke-Follow $b.Name }
+-        elseif ($up -and -not $b.Up) { $b.Up = $true; Write-WatchLog "$($b.Name) is back on this PC" }
++        if ($b.Up -and -not $up) { $b.Up = $false; Set-DeviceAway $b.Name }
++        elseif ($up -and -not $b.Up) { $b.Up = $true; Set-DeviceBack $b.Name }
+       }
+     }
++    if ($script:awaySince.Count) { Invoke-DueFollows }
+     $now = Get-Date
+     if ($now -lt $cooldownUntil -or [LogiCursor]::AnyButtonDown()) { $since = $null; continue }
+     $p = New-Object LogiCursor+POINT; [void][LogiCursor]::GetCursorPos([ref]$p)
+diff -ru a/LogiSwitch/LogiSwitch.swift b/LogiSwitch/LogiSwitch.swift
+--- a/LogiSwitch/LogiSwitch.swift	2026-11-26 12:35:16.000000000 +0000
++++ b/LogiSwitch/LogiSwitch.swift	2026-12-01 00:15:02.262937573 +0000
+@@ -273,12 +273,48 @@
+   return v.doubleValue / 1_000_000_000
+ }
+ 
++/// Tells a real Easy-Switch press apart from a Bluetooth hiccup. A device whose link drops for a moment
++/// (interference, a weak battery: the pointer gets choppy, then the link resets) disconnects and comes
++/// back within a second or two. A device sent to the other computer stays away. So a disconnect only
++/// counts as a switch once the device has stayed away for `wait` seconds. Pure logic, see --self-test.
++struct FollowGate {
++  static let wait: TimeInterval = 3
++  private(set) var away: [String: (name: String, since: Date)] = [:]
++
++  /// The device with this key disconnected at `t`.
++  mutating func left(_ key: String, name: String, at t: Date) {
++    if away[key] == nil { away[key] = (name, t) }
++  }
++  /// The device connected again at `t`: returns how long it was away, or nil if it was not away.
++  /// Matched by key, or by name if the system gave it a new location after the reconnect.
++  mutating func back(_ key: String, name: String, at t: Date) -> TimeInterval? {
++    let k = away[key] != nil ? key : away.first(where: { $0.value.name == name })?.key
++    guard let found = k, let a = away.removeValue(forKey: found) else { return nil }
++    return t.timeIntervalSince(a.since)
++  }
++  /// The devices that have stayed away for `wait` seconds by `t`: these really switched away.
++  /// Each is returned once, with the time it left.
++  mutating func due(at t: Date) -> [(name: String, since: Date)] {
++    let done = away.filter { t.timeIntervalSince($0.value.since) >= FollowGate.wait - 0.05 }
++    for k in done.keys { away.removeValue(forKey: k) }
++    return done.values.sorted { $0.name < $1.name }
++  }
++}
++
+ /// "Whichever device you switch, the other follows": notices a Logitech Bluetooth keyboard or mouse
+ /// disconnecting from this Mac (its own Easy-Switch button was pressed). Runs on the main run loop.
++/// A disconnect is reported only if the device is still away after FollowGate.wait seconds.
+ final class KeyboardWatch {
+   let mgr = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
+   var keyboards: [String: String] = [:]   // device key -> name, for connected Logitech devices
+-  var onKeyboardLeft: ((String) -> Void)?   // called with the name of the device that left
++  var gate = FollowGate()
++  var onKeyboardLeft: ((String, Date) -> Void)?   // name of the device that left, and when it left
++  var onKeyboardBack: ((String, TimeInterval) -> Void)?   // a device came back after a short dropout
++
++  /// Reports the devices that are still away after the wait.
++  func settle() {
++    for d in gate.due(at: Date()) { onKeyboardLeft?(d.name, d.since) }
++  }
+ 
+   static func key(_ d: IOHIDDevice) -> String { "\(productID(d))-\(locationID(d))" }
+ 
+@@ -288,12 +324,17 @@
+     IOHIDManagerRegisterDeviceMatchingCallback(mgr, { ctx, _, _, dev in
+       guard let ctx = ctx else { return }
+       let me = Unmanaged<KeyboardWatch>.fromOpaque(ctx).takeUnretainedValue()
+-      me.keyboards[KeyboardWatch.key(dev)] = productName(dev)
++      let k = KeyboardWatch.key(dev), n = productName(dev)
++      me.keyboards[k] = n
++      if let gone = me.gate.back(k, name: n, at: Date()) { me.onKeyboardBack?(n, gone) }
+     }, ctx)
+     IOHIDManagerRegisterDeviceRemovalCallback(mgr, { ctx, _, _, dev in
+       guard let ctx = ctx else { return }
+       let me = Unmanaged<KeyboardWatch>.fromOpaque(ctx).takeUnretainedValue()
+-      if let n = me.keyboards.removeValue(forKey: KeyboardWatch.key(dev)) { me.onKeyboardLeft?(n) }
++      let k = KeyboardWatch.key(dev)
++      guard let n = me.keyboards.removeValue(forKey: k) else { return }
++      me.gate.left(k, name: n, at: Date())
++      DispatchQueue.main.asyncAfter(deadline: .now() + FollowGate.wait) { me.settle() }
+     }, ctx)
+     IOHIDManagerScheduleWithRunLoop(mgr, CFRunLoopGetMain(), CFRunLoopMode.defaultMode.rawValue)
+     IOHIDManagerOpen(mgr, IOOptionBits(kIOHIDOptionsTypeNone))
+@@ -1006,7 +1047,10 @@
+     }
+     fm.createFile(atPath: markerURL.path, contents: nil)
+     watcher.onHit = { [weak self] in self?.edgeHit() }
+-    keyboardWatch.onKeyboardLeft = { [weak self] name in self?.keyboardLeft(name) }
++    keyboardWatch.onKeyboardLeft = { [weak self] name, since in self?.keyboardLeft(name, since: since) }
++    keyboardWatch.onKeyboardBack = { name, gone in
++      logLine("\(name) dropped out for \(String(format: "%.1f", gone)) s and came back - a connection hiccup, not a switch; nothing follows")
++    }
+     keyboardWatch.start()
+     startClipboardSync()
+     let wnc = NSWorkspace.shared.notificationCenter
+@@ -1098,11 +1142,13 @@
+     switchAndCheck(ch)
+   }
+ 
+-  /// A keyboard or mouse left this Mac (its own Easy-Switch button was pressed): the devices
+-  /// still connected here follow it. (The one that left is no longer connected, so it is skipped.)
+-  func keyboardLeft(_ name: String) {
++  /// A keyboard or mouse left this Mac (its own Easy-Switch button was pressed) and stayed away for
++  /// FollowGate.wait seconds: the devices still connected here follow it. (The one that left is no
++  /// longer connected, so it is skipped.) `since` is when it left; a device that left within 5 s of
++  /// our own switch (before or after it) was part of that switch.
++  func keyboardLeft(_ name: String, since: Date) {
+     guard settings.active else { return }
+-    if Date().timeIntervalSince(lastSwitch) < 5 { logLine("\(name) left (part of our own switch)"); return }
++    if since.timeIntervalSince(lastSwitch) < 5 { logLine("\(name) left (part of our own switch)"); return }
+     let idle = systemIdleSeconds()
+     if idle > 60 { logLine("\(name) left while this Mac was idle for \(Int(idle)) s - treated as sleep/power-off, nothing follows"); return }
+     logLine("\(name) switched away -> the other devices follow to channel \(settings.channel)")
+@@ -1487,6 +1533,31 @@
+   return args[i + 1]
+ }
+ 
++// Checks the decision logic that needs no devices: LogiSwitch --self-test (exit code 0 = all passed).
++if args.contains("--self-test") {
++  var failed = 0
++  func check(_ ok: Bool, _ what: String) { print((ok ? "ok    " : "FAIL  ") + what); if !ok { failed += 1 } }
++  let t0 = Date(timeIntervalSince1970: 1_000_000)
++  func at(_ s: TimeInterval) -> Date { t0.addingTimeInterval(s) }
++  var g = FollowGate()
++  g.left("1-1", name: "MX Vertical", at: at(0))
++  check(g.due(at: at(1)).isEmpty, "a mouse away for 1 s has not switched yet")
++  check(g.back("1-1", name: "MX Vertical", at: at(1.5)) == 1.5, "a mouse back after 1.5 s is a dropout")
++  check(g.due(at: at(10)).isEmpty, "nothing follows after a dropout")
++  g.left("2-2", name: "ERGO K860", at: at(20))
++  g.left("2-2", name: "ERGO K860", at: at(21))
++  check(g.due(at: at(22)).isEmpty, "a keyboard away for 2 s has not switched yet")
++  let d = g.due(at: at(20 + FollowGate.wait))
++  check(d.count == 1 && d.first?.name == "ERGO K860" && d.first?.since == at(20), "a keyboard still away after the wait has switched, from when it first left")
++  check(g.due(at: at(60)).isEmpty, "it is reported only once")
++  check(g.back("2-2", name: "ERGO K860", at: at(61)) == nil, "coming back later is not a dropout")
++  g.left("1-1", name: "MX Vertical", at: at(100))
++  check(g.back("1-7", name: "MX Vertical", at: at(101)) != nil, "a mouse back under a new location still counts as back")
++  check(g.back("3-3", name: "Other", at: at(102)) == nil, "a device that never left is not back")
++  print(failed == 0 ? "all passed" : "\(failed) failed")
++  exit(failed == 0 ? 0 : 1)
++}
++
+ if args.contains("--configure") {
+   var s = loadSettings()
+   if let v = argValue("--edge")?.capitalized, ["Left", "Right"].contains(v) { s.edge = v }
+diff -ru a/LogiSwitch/README.txt b/LogiSwitch/README.txt
+--- a/LogiSwitch/README.txt	2026-11-25 16:55:02.000000000 +0000
++++ b/LogiSwitch/README.txt	2026-12-01 00:15:33.180545033 +0000
+@@ -3,9 +3,11 @@
+ Two ways to move your Logitech keyboard AND mouse to the other computer together:
+   1. Push the cursor against the screen edge that faces the other computer.
+   2. Press the Easy-Switch button on EITHER the keyboard or the mouse - the other
+-     one follows automatically within about a second.
++     one follows automatically within about 3 seconds.
+ (Follow is skipped when the computer has been idle for over a minute, so a device
+-that merely goes to sleep or is switched off does not drag the other one away.)
++that merely goes to sleep or is switched off does not drag the other one away.
++It also waits 3 seconds to see that the device really left: a device whose
++Bluetooth link only dropped for a moment comes back, and then nothing follows.)
+ 
+ It sends Logitech's own Easy-Switch "change channel" command over the existing
+ Bluetooth or USB-receiver (Unifying / Bolt) connection.
+diff -ru a/LogiSwitch/version.txt b/LogiSwitch/version.txt
+--- a/LogiSwitch/version.txt	2026-11-26 12:35:16.000000000 +0000
++++ b/LogiSwitch/version.txt	2026-12-01 00:15:24.709057060 +0000
+@@ -1 +1 @@
+-1.4.9
++1.4.10
