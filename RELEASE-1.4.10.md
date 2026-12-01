@@ -1,7 +1,15 @@
 # Install and release LogiSwitch 1.4.10 (for a Claude Code session on Shahrouz's Mac)
 
-1.4.10 fixes this fault: a short Bluetooth dropout sent the keyboard and mouse to the PC with the pointer
-mid-screen. See `changes/1.4.10.patch` and pull request 1. Do the steps in this order. Stop and tell
+1.4.10 has three changes. See `changes/1.4.10.patch` and pull request 1.
+- A short Bluetooth dropout no longer sends the keyboard and mouse to the other computer (the device
+  must stay away 3 s before the other one follows).
+- Updates are manual only: nothing is checked, downloaded or installed by itself. Mac: menu bar icon >
+  Update > Check for updates now. PC: tray icon > Check for updates now. The Mac no longer pushes
+  PC files to the PC unless the PC asks.
+- The edge hold is 100 ms (it was 50 ms in every earlier version).
+
+Because 1.4.9 still updates by itself, the PC will install 1.4.10 automatically after step 5. That is
+the last automatic update; after it, updates come only when Shahrouz presses Check for updates now. Do the steps in this order. Stop and tell
 Shahrouz if a step fails. Ask him before step 5, because step 5 sends the update to his PC too.
 
 ## 1. Get the files
@@ -32,7 +40,8 @@ A="$HOME/Library/Application Support/LogiSwitch"
 grep "started v" "$A/watch.log" | tail -1   # must say v1.4.10
 ```
 
-Then ask Shahrouz to do these two things, and check `$A/watch.log` after each:
+Then ask Shahrouz to do these things, and check `$A/watch.log` after each:
+- Wait 5 minutes: watch.log must show no "update check" line (updates are manual now).
 - Push the pointer against the Mac's left edge: both devices go to the PC at once.
 - Come back, then press Easy-Switch key 1 on the keyboard: the mouse follows about 3 seconds later.
 

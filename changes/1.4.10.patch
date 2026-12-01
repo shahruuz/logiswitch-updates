@@ -1,7 +1,61 @@
 diff -ru a/LogiSwitch/LogiSwitch.ps1 b/LogiSwitch/LogiSwitch.ps1
 --- a/LogiSwitch/LogiSwitch.ps1	2026-11-26 12:35:16.000000000 +0000
-+++ b/LogiSwitch/LogiSwitch.ps1	2026-12-01 00:15:24.707359713 +0000
-@@ -955,8 +955,9 @@
++++ b/LogiSwitch/LogiSwitch.ps1	2026-12-01 00:53:33.110040308 +0000
+@@ -17,7 +17,7 @@
+   [string[]]$Name,
+   [switch]$Watch,
+   [ValidateSet('Right','Left')][string]$Edge = 'Right',
+-  [int]$DwellMs = 50,
++  [int]$DwellMs = 100,
+   [switch]$DryRun,
+   [int]$MaxSeconds = 0,
+   [double]$RefreshMinutes = 3,
+@@ -742,7 +742,7 @@
+   # Updates from the Mac: when the PC connects, the Mac offers its version of these files. If it is
+   # newer, the PC asks for them, unpacks them under incoming\ and runs the installer quietly (settings kept).
+   $script:myVersion = try { (Get-Content (Join-Path $logDir 'version.txt') -ErrorAction Stop | Select-Object -First 1).Trim() } catch { '0.0' }
+-  $script:updAskedAt = [DateTime]::MinValue
++  $script:updAskedAt = [DateTime]::MinValue; $script:macHas = $null
+   $script:installStarted = $false
+   $script:clipStatus = ''
+   try { Set-Content -LiteralPath (Join-Path $logDir 'clip-status.txt') -Value 'off' -Encoding UTF8 } catch {}
+@@ -773,14 +773,15 @@
+       return
+     }
+     if ($u[0] -eq 0x20) {
++      # Updates are manual only (since 1.4.10): remember what the Mac has; "Check for updates now" fetches it.
+       $v = [Text.Encoding]::UTF8.GetString($u, 1, $u.Length - 1).Trim()
+-      if ((Test-Newer $v $script:myVersion) -and ((Get-Date) - $script:updAskedAt).TotalMinutes -ge 10) {
+-        $script:updAskedAt = Get-Date
+-        Write-WatchLog "update: the Mac has LogiSwitch $v (this PC has $($script:myVersion)) - fetching it"
+-        [void][ClipSync]::RequestUpdate()
++      if ((Test-Newer $v $script:myVersion) -and $v -ne $script:macHas) {
++        Write-WatchLog "update: the Mac has LogiSwitch $v (this PC has $($script:myVersion)) - choose Check for updates now to install it"
+       }
++      $script:macHas = $v
+       return
+     }
++    if (((Get-Date) - $script:updAskedAt).TotalMinutes -ge 5) { Write-WatchLog "update: the Mac sent an update that was not asked for - ignored (updates are manual)"; return }
+     try {
+       $i = 1; $vl = [int]$u[$i]; $i++
+       $v = [Text.Encoding]::UTF8.GetString($u, $i, $vl).Trim(); $i += $vl
+@@ -824,13 +825,13 @@
+     } catch { Write-WatchLog "ERROR: update from the update feed failed: $($_.Exception.Message)" }
+   }
+ 
+-  # Updates from sghadimi.com, on any network: every hour (first 2 minutes after start) a background
++  # Updates from sghadimi.com, on any network: only when "Check for updates now" is chosen (since 1.4.10; before, every hour) a background
+   # thread reads update/latest.txt and latest.sig. latest.txt names the newest version, its zip and the
+   # zip's SHA-256; latest.sig is an ECDSA P-256 signature of it, made with a key that exists only on the
+   # developer's Mac, checked here with Windows' own crypto (bcrypt.dll). Nothing is sent but the downloads.
+   # Two sources with the same signed files: GitHub first, sghadimi.com if GitHub cannot be reached.
+   $webFeed = 'https://raw.githubusercontent.com/shahruuz/logiswitch-updates/main/ https://sghadimi.com/tools/logiswitch/update/'
+-  $script:nextWebCheck = (Get-Date).AddMinutes(2)
++  $script:nextWebCheck = [DateTime]::MaxValue   # manual only (since 1.4.10): "Check for updates now" sets it
+   $script:lastNowLook = [DateTime]::MinValue; $script:lastUpdChecks = -1
+   $script:webUpd = [bool]('WebUpdate' -as [type])
+   if (-not $script:webUpd) {
+@@ -955,8 +956,9 @@
      $b = @($script:ble | Where-Object { $_.Name -eq $d.Name }) | Select-Object -First 1
      if ($b) { return [bool]$b.Up } else { return $true }
    }
@@ -13,7 +67,7 @@ diff -ru a/LogiSwitch/LogiSwitch.ps1 b/LogiSwitch/LogiSwitch.ps1
      $idle = [LogiCursor]::IdleSeconds()
      if ($idle -gt 60) { Write-WatchLog ("$who left while this PC was idle for {0:N0} s - treated as sleep/power-off, nothing follows" -f $idle); return }
      $others = @($cache | Where-Object { $_.Name -ne $who -and (Test-StillHere $_) })
-@@ -964,6 +965,26 @@
+@@ -964,6 +966,26 @@
      Invoke-LogiSwitch ("$who switched away -> {0} follow" -f (($others | ForEach-Object Name) -join ' + ')) $others
    }
  
@@ -40,7 +94,30 @@ diff -ru a/LogiSwitch/LogiSwitch.ps1 b/LogiSwitch/LogiSwitch.ps1
    # Bluetooth devices: Windows reports their live connection state (WinRT), so a mouse or keyboard
    # switched away with its own Easy-Switch button is noticed within ~0.25 s.
    $script:ble = @(); $script:bleNames = ''; $script:asTask = $null; $script:lastBlePoll = [DateTime]::MinValue
-@@ -1113,8 +1134,8 @@
+@@ -1078,14 +1100,20 @@
+       if (((Get-Date) - $script:lastNowLook).TotalSeconds -ge 1) {
+         $script:lastNowLook = Get-Date
+         $nowFile = Join-Path $logDir 'check-now'
+-        if (Test-Path $nowFile) { Remove-Item $nowFile -Force -ErrorAction SilentlyContinue; $script:nextWebCheck = Get-Date }
++        if (Test-Path $nowFile) {
++          Remove-Item $nowFile -Force -ErrorAction SilentlyContinue; $script:nextWebCheck = Get-Date
++          if ($script:macHas -and (Test-Newer $script:macHas $script:myVersion) -and [ClipSync]::RequestUpdate()) {
++            $script:updAskedAt = Get-Date
++            Write-WatchLog "update: asked the Mac for LogiSwitch $($script:macHas) (you chose Check for updates now)"
++          }
++        }
+         $r = [WebUpdate]::LastResult; $k = [WebUpdate]::Checks
+         if ($r -and $k -ne $script:lastUpdChecks) {
+           try { Set-Content -LiteralPath (Join-Path $logDir 'update-status.txt') -Value ("{0:HH:mm} {1}" -f (Get-Date), $r) -Encoding UTF8 -ErrorAction Stop; $script:lastUpdChecks = $k } catch {}
+         }
+       }
+       if ((Get-Date) -ge $script:nextWebCheck) {
+-        $script:nextWebCheck = (Get-Date).AddHours(1)
++        $script:nextWebCheck = [DateTime]::MaxValue   # next check only when asked again
+         [WebUpdate]::CheckAsync($webFeed, $script:myVersion, $logDir)
+       }
+       for ($m = [WebUpdate]::TakeInfo(); $m; $m = [WebUpdate]::TakeInfo()) { Write-WatchLog $m }
+@@ -1113,8 +1141,8 @@
      }
      if ($MaxSeconds -gt 0 -and ((Get-Date) - $start).TotalSeconds -ge $MaxSeconds) { break }
      for ($ev = [KeyboardFollow]::Take(); $ev; $ev = [KeyboardFollow]::Take()) {
@@ -51,7 +128,7 @@ diff -ru a/LogiSwitch/LogiSwitch.ps1 b/LogiSwitch/LogiSwitch.ps1
        elseif ($ev -like 'info:*') { Write-WatchLog $ev.Substring(5) }
      }
      if ($script:clipOn -and ((Get-Date) - $script:lastClipPoll).TotalMilliseconds -ge 120) {
-@@ -1173,10 +1194,11 @@
+@@ -1173,10 +1201,11 @@
        $script:lastBlePoll = Get-Date
        foreach ($b in $script:ble) {
          $up = ($b.Le.ConnectionStatus -eq 'Connected')
@@ -67,7 +144,7 @@ diff -ru a/LogiSwitch/LogiSwitch.ps1 b/LogiSwitch/LogiSwitch.ps1
      $p = New-Object LogiCursor+POINT; [void][LogiCursor]::GetCursorPos([ref]$p)
 diff -ru a/LogiSwitch/LogiSwitch.swift b/LogiSwitch/LogiSwitch.swift
 --- a/LogiSwitch/LogiSwitch.swift	2026-11-26 12:35:16.000000000 +0000
-+++ b/LogiSwitch/LogiSwitch.swift	2026-12-01 00:15:02.262937573 +0000
++++ b/LogiSwitch/LogiSwitch.swift	2026-12-01 00:53:33.109524475 +0000
 @@ -273,12 +273,48 @@
    return v.doubleValue / 1_000_000_000
  }
@@ -138,6 +215,24 @@ diff -ru a/LogiSwitch/LogiSwitch.swift b/LogiSwitch/LogiSwitch.swift
      }, ctx)
      IOHIDManagerScheduleWithRunLoop(mgr, CFRunLoopGetMain(), CFRunLoopMode.defaultMode.rawValue)
      IOHIDManagerOpen(mgr, IOOptionBits(kIOHIDOptionsTypeNone))
+@@ -800,7 +841,7 @@
+ 
+ 
+ // MARK: - Updates from sghadimi.com
+-// Every hour (and 2 minutes after start) the app reads update/latest.txt and latest.sig there. latest.txt
++// Only when someone chooses Update > Check for updates now (since 1.4.10; before, every hour) the app reads update/latest.txt and latest.sig there. latest.txt
+ // says the newest version, its zip file and the zip's SHA-256; latest.sig is an ECDSA P-256 signature of
+ // latest.txt made with a key that exists only on the developer's Mac. Nothing is sent but the download
+ // requests. A newer, correctly signed version is unpacked under updates/ and installed with install.sh,
+@@ -989,7 +1030,7 @@
+       if (systemIdleSeconds() > 30) != slow { retune(); if !slow { return } }
+     }
+     guard settings.active else { return }
+-    watcher.tick(edge: settings.edge, dwell: 0.05)
++    watcher.tick(edge: settings.edge, dwell: 0.1)   // hold at the edge for 100 ms (was 50 ms up to 1.4.9)
+   }
+ 
+   func applicationDidFinishLaunching(_ notification: Notification) {
 @@ -1006,7 +1047,10 @@
      }
      fm.createFile(atPath: markerURL.path, contents: nil)
@@ -150,7 +245,46 @@ diff -ru a/LogiSwitch/LogiSwitch.swift b/LogiSwitch/LogiSwitch.swift
      keyboardWatch.start()
      startClipboardSync()
      let wnc = NSWorkspace.shared.notificationCenter
-@@ -1098,11 +1142,13 @@
+@@ -1028,12 +1072,7 @@
+     house.tolerance = 5
+     RunLoop.main.add(house, forMode: .common)
+     retune()
+-    if !dryRun {
+-      DispatchQueue.main.asyncAfter(deadline: .now() + 120) { [weak self] in self?.checkWebUpdate() }
+-      let up = Timer(timeInterval: 3600, repeats: true) { [weak self] _ in self?.checkWebUpdate() }
+-      up.tolerance = 600
+-      RunLoop.main.add(up, forMode: .common)
+-    }
++    // Updates are manual only (since 1.4.10): menu bar icon > Update > Check for updates now.
+     refreshTimer = Timer.scheduledTimer(withTimeInterval: 180, repeats: true) { _ in
+       hidQueue.async { _ = discover() }
+     }
+@@ -1075,7 +1114,11 @@
+       }
+       DispatchQueue.main.async {
+         guard let self = self else { return }
+-        guard let (v, dir) = found else { self.updating = false; return }
++        guard let (v, dir) = found else {
++          self.updating = false
++          _ = self.alert("No update installed", "LogiSwitch \(appVersion) is on this Mac, and no newer version was found. If the check failed, the reason is in the log (menu > Open log).")
++          return
++        }
+         // Updates are built here from source: without Apple's compiler, skip instead of starting its installer.
+         let xc = Process(); xc.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun"); xc.arguments = ["--find", "swiftc"]
+         xc.standardOutput = FileHandle.nullDevice; xc.standardError = FileHandle.nullDevice
+@@ -1083,6 +1126,11 @@
+         xc.waitUntilExit()
+         guard xc.terminationStatus == 0 else {
+           logLine("update: LogiSwitch \(v) is available, but this Mac has no Command Line Tools to build it - skipped (run install.sh from the new version once)")
++          _ = self.alert("Update not installed", "LogiSwitch \(v) is available, but this Mac has no Command Line Tools to build it.")
++          self.updating = false; return
++        }
++        guard self.alert("Install LogiSwitch \(v)?", "This Mac has \(appVersion). LogiSwitch restarts after the install, and your settings are kept.", confirm: true, button: "Install") else {
++          logLine("update: LogiSwitch \(v) is available - not installed (you chose Cancel)")
+           self.updating = false; return
+         }
+         logLine("update: installing LogiSwitch \(v) from the update feed (settings are kept)")
+@@ -1098,11 +1146,13 @@
      switchAndCheck(ch)
    }
  
@@ -168,7 +302,64 @@ diff -ru a/LogiSwitch/LogiSwitch.swift b/LogiSwitch/LogiSwitch.swift
      let idle = systemIdleSeconds()
      if idle > 60 { logLine("\(name) left while this Mac was idle for \(Int(idle)) s - treated as sleep/power-off, nothing follows"); return }
      logLine("\(name) switched away -> the other devices follow to channel \(settings.channel)")
-@@ -1487,6 +1533,31 @@
+@@ -1175,18 +1225,8 @@
+         if let n = SCDynamicStoreCopyLocalHostName(nil) as String?, !n.isEmpty, let s = self { s.clipServer.sendMessage(0x23, Data((n + ".local").utf8)) }
+         self?.pcSeenAt = Date()
+         self?.clipServer.sendMessage(0x24, Data())   // ask for the PC's log (saved as pc-watch.log)
+-        // Older PC versions may not answer the offer: if the PC has not asked within 20 s, send the files
+-        // anyway (the PC installs them only if they are newer than what it has). At most once per 30 min.
+-        let connectedAt = Date()
+-        DispatchQueue.main.asyncAfter(deadline: .now() + 20) {
+-          guard let s = self, s.clipServer.isConnected, s.pcAskedAt < connectedAt,
+-                Date().timeIntervalSince(s.pcPushedAt) > 1800, let pkg = pcUpdatePackage() else { return }
+-          s.pcPushedAt = Date()
+-          DispatchQueue.global(qos: .utility).async {
+-            let ok = s.clipServer.sendMessage(0x22, pkg)
+-            logLine(ok ? "update: sent LogiSwitch \(pcVersion() ?? "?") to the PC without being asked (\(pkg.count / 1024) KB); it installs it if it is newer" : "update: could not send the update to the PC (it disconnected)")
+-          }
+-        }
++        // Updates are manual only (since 1.4.10): the PC files are sent only when the PC asks for them,
++        // which it does only after someone chooses "Check for updates now" on the PC.
+         // Remember which network the PC is on (by its router), for the away check at the edge.
+         if let r = currentRouter() { fm.createFile(atPath: pcSeenURL.path, contents: Data("router=\(r)\n".utf8)) }
+         guard let s = self, let t = s.pendingClip else { return }
+@@ -1354,6 +1394,8 @@
+     miUpdSrc = item("Reinstall from the original folder", #selector(updateFromSource))
+     updMenu.addItem(miUpdSrc)
+     updMenu.addItem(item("Update from a folder...", #selector(updateFromFolder)))
++    updMenu.addItem(.separator())
++    updMenu.addItem(item("Check for updates now...", #selector(checkUpdatesNow)))
+     upd.submenu = updMenu
+     menu.addItem(upd)
+     menu.addItem(item("Uninstall...", #selector(uninstall)))
+@@ -1394,16 +1436,24 @@
+     refreshUI()
+   }
+ 
+-  func alert(_ title: String, _ text: String, confirm: Bool = false) -> Bool {
++  func alert(_ title: String, _ text: String, confirm: Bool = false, button: String = "Uninstall") -> Bool {
+     NSApp.activate(ignoringOtherApps: true)
+     let a = NSAlert()
+     a.messageText = title
+     a.informativeText = text
+-    a.addButton(withTitle: confirm ? "Uninstall" : "OK")
++    a.addButton(withTitle: confirm ? button : "OK")
+     if confirm { a.addButton(withTitle: "Cancel") }
+     return a.runModal() == .alertFirstButtonReturn
+   }
+ 
++  /// The only way updates come in (since 1.4.10): nothing is checked, downloaded or installed by itself.
++  @objc func checkUpdatesNow() {
++    if dryRun { _ = alert("LogiSwitch", "Update checks are off in the dry-run mode."); return }
++    if updating { _ = alert("LogiSwitch", "An update check is already running."); return }
++    logLine("update: checking for updates (you chose Check for updates now)")
++    checkWebUpdate()
++  }
++
+   @objc func toggleActive() { settings.active.toggle(); apply(settings.active ? "resumed" : "paused"); retune() }
+   @objc func sendNow() { switchAndCheck(settings.channel) }
+ 
+@@ -1487,6 +1537,31 @@
    return args[i + 1]
  }
  
@@ -200,9 +391,21 @@ diff -ru a/LogiSwitch/LogiSwitch.swift b/LogiSwitch/LogiSwitch.swift
  if args.contains("--configure") {
    var s = loadSettings()
    if let v = argValue("--edge")?.capitalized, ["Left", "Right"].contains(v) { s.edge = v }
+diff -ru a/LogiSwitch/MAC-START-HERE.txt b/LogiSwitch/MAC-START-HERE.txt
+--- a/LogiSwitch/MAC-START-HERE.txt	2026-11-25 16:55:02.000000000 +0000
++++ b/LogiSwitch/MAC-START-HERE.txt	2026-12-01 00:53:33.114432977 +0000
+@@ -16,7 +16,7 @@
+ 
+ What the tool does:
+ - Switches both devices to the PC when I push the cursor against the Mac's LEFT edge
+-  (50 ms hold), or when I press the Easy-Switch button on either device (the other
++  (100 ms hold), or when I press the Easy-Switch button on either device (the other
+   follows). It sends the Logitech HID++ 2.0 "Change Host" command (feature 0x1814) over
+   IOKit HID, confirms the device actually left, and re-sends up to 3 times if not.
+ - Optionally shares the plain-text clipboard with the PC. This Mac LISTENS on TCP 51888
 diff -ru a/LogiSwitch/README.txt b/LogiSwitch/README.txt
 --- a/LogiSwitch/README.txt	2026-11-25 16:55:02.000000000 +0000
-+++ b/LogiSwitch/README.txt	2026-12-01 00:15:33.180545033 +0000
++++ b/LogiSwitch/README.txt	2026-12-01 00:53:41.735131658 +0000
 @@ -3,9 +3,11 @@
  Two ways to move your Logitech keyboard AND mouse to the other computer together:
    1. Push the cursor against the screen edge that faces the other computer.
@@ -217,6 +420,17 @@ diff -ru a/LogiSwitch/README.txt b/LogiSwitch/README.txt
  
  It sends Logitech's own Easy-Switch "change channel" command over the existing
  Bluetooth or USB-receiver (Unifying / Bolt) connection.
+@@ -69,7 +71,9 @@
+   Start at login .................... on / off
+   Show devices / Re-detect devices / Open log
+   Create support report for Claude... see below
+-  Update ............................ reinstall from the original folder, or pick a
++  Update ............................ Check for updates now (the ONLY way updates come
++                                      in: nothing updates by itself since 1.4.10),
++                                      reinstall from the original folder, or pick a
+                                       folder with a newer copy (settings are kept)
+   Uninstall... ...................... stop, remove from login, delete files
+   Exit / Quit ....................... until next login
 diff -ru a/LogiSwitch/version.txt b/LogiSwitch/version.txt
 --- a/LogiSwitch/version.txt	2026-11-26 12:35:16.000000000 +0000
 +++ b/LogiSwitch/version.txt	2026-12-01 00:15:24.709057060 +0000
