@@ -8,7 +8,8 @@ About the tool: https://sghadimi.com/tools/logiswitch/
 - `latest.sig`: an ECDSA P-256 signature of latest.txt. The signing key never leaves the developer's Mac.
 - `LogiSwitch-<version>.zip`: the source of that version.
 
-LogiSwitch checks here every hour (and sghadimi.com if GitHub cannot be reached). It installs only a
+LogiSwitch 1.4.10 and older check here every hour (and sghadimi.com if GitHub cannot be reached).
+From 1.4.11, LogiSwitch checks only when you choose "Check for updates now" in its menu. It installs only a
 newer version whose signature and checksum are correct, and ignores anything else.
 
 To install by hand: download the newest zip, unzip it, then double-click `Install.cmd` (Windows)
