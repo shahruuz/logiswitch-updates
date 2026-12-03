@@ -1,3 +1,3 @@
-version=1.4.14
-file=LogiSwitch-1.4.14.zip
-sha256=4ab74dd43566966f65db6ee193d0896a99e3bad2b8f232e50aa037fa1d72fd0d
+version=1.4.15
+file=LogiSwitch-1.4.15.zip
+sha256=f385fac9e10095083872f200363cd7027fb469f340d044ddb5b1e10e3bf04664
